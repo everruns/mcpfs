@@ -353,7 +353,7 @@ def check_merged_catalog(root):
 
 
 @contextlib.contextmanager
-def mounted(path, mount_args=(), server_args=(), *, named_servers=()):
+def mounted(path, mount_args=(), server_args=(), *, named_servers=(), uri=None):
     path.mkdir()
     command = [sys.argv[1], "mount"]
     if named_servers:
@@ -370,8 +370,11 @@ def mounted(path, mount_args=(), server_args=(), *, named_servers=()):
                     *sys.argv[2:],
                     "--fixture-name",
                     name,
+                    *server_args,
                 ]
             )
+    elif uri:
+        command.extend([uri, path])
     else:
         command.extend(["stdio://", path, *mount_args, "--", *sys.argv[2:], *server_args])
     proc = subprocess.Popen(command)

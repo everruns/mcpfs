@@ -9,7 +9,7 @@ use serde_json::Value;
 use crate::catalog_budget::CatalogBudget;
 use crate::tree::{DESCRIPTION, Entry, FRONTMATTER, NAME, NAMESPACES, ROOT, Tree, URI};
 
-const USAGE: &str = "Usage: search [--tools] [--resources] [--skills] [--] QUERY\n\
+const USAGE: &str = "Usage: search [--tools] [--resources] [--skills] [--events] [--] QUERY\n\
 Search names and descriptions for a case-insensitive literal substring.\n\
 Print matching paths relative to the mount root.";
 
@@ -32,7 +32,7 @@ fn write_row(
     let mut displayed = path.rsplit('/').next().unwrap_or(path);
     let frontmatter;
     match namespace {
-        "tools" if name.is_none() => return Ok(()),
+        "tools" | "events" if name.is_none() => return Ok(()),
         "resources" => {
             let Some(uri) = uri else {
                 return Ok(());
