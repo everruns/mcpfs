@@ -7,6 +7,8 @@ use rmcp::model::{
 };
 use serde_json::Value;
 
+use crate::events;
+
 pub(crate) const LIST_SKILLS: &str = "skills/list";
 pub(crate) const READ_DIRECTORY: &str = "resources/directory/read";
 pub(crate) const RAW_CATALOG: &str = "mcpfs.catalog-result";
@@ -22,7 +24,10 @@ impl CatalogRequests {
     pub(crate) fn sent(&self, message: &ClientJsonRpcMessage) {
         match message {
             ClientJsonRpcMessage::Request(request)
-                if matches!(request.request.method(), LIST_SKILLS | READ_DIRECTORY) =>
+                if matches!(
+                    request.request.method(),
+                    LIST_SKILLS | READ_DIRECTORY | events::LIST | events::POLL
+                ) =>
             {
                 self.0.lock().unwrap().insert(request.id.clone());
             }

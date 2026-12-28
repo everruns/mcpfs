@@ -114,6 +114,38 @@ fn is_option_name(name: &str) -> bool {
     !name.is_empty() && !name.contains(['=', '\0'])
 }
 
+/// Types of the arguments a schema declares, for callers that spell them as text.
+#[derive(Debug)]
+pub(crate) struct ArgumentTypes {
+    fields: BTreeMap<String, String>,
+    // Applies to undeclared names, but only if the schema declares none.
+    fallback: Option<String>,
+}
+
+impl ArgumentTypes {
+    pub(crate) fn new(schema: &Value) -> Self {
+        let Some(options) = help::option_types(schema, OPTION_LIMIT) else {
+            return Self {
+                fields: BTreeMap::new(),
+                fallback: Some("json-only".into()),
+            };
+        };
+        Self {
+            fallback: options.fields.is_empty().then_some(options.fallback),
+            fields: options
+                .fields
+                .into_iter()
+                .map(|(name, hint)| (name.to_owned(), hint))
+                .collect(),
+        }
+    }
+
+    pub(crate) fn parse(&self, name: &str, text: &str) -> Result<Value> {
+        let hint = self.fields.get(name).or(self.fallback.as_ref());
+        option_value(name, hint.map_or("forbidden", String::as_str), text)
+    }
+}
+
 // Decode each value separately so even quotes, newlines and commas are always data.
 fn option_value(name: &str, hint: &str, text: &str) -> Result<Value> {
     ensure!(hint != "forbidden", "unknown option --{name}");

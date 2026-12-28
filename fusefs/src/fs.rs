@@ -20,6 +20,11 @@ pub(crate) struct Mount {
     gid: u32,
 }
 
+/// Followers such as tail compare sizes, so a growing log must bypass the attribute cache.
+fn ttl(attr: &Attr) -> Duration {
+    if attr.live { Duration::ZERO } else { TTL }
+}
+
 fn file_type(kind: FileKind) -> FileType {
     match kind {
         FileKind::Directory => FileType::Directory,
@@ -74,14 +79,14 @@ fn xattr(reply: ReplyXattr, size: u32, bytes: &[u8]) {
 impl Filesystem for Mount {
     fn lookup(&mut self, _: &Request<'_>, parent: u64, name: &OsStr, reply: ReplyEntry) {
         match self.vfs.lookup(parent, name) {
-            Ok(attr) => reply.entry(&TTL, &self.file_attr(attr), 0),
+            Ok(attr) => reply.entry(&ttl(&attr), &self.file_attr(attr), 0),
             Err(error) => reply.error(errno(error)),
         }
     }
 
     fn getattr(&mut self, _: &Request<'_>, ino: u64, fh: Option<u64>, reply: ReplyAttr) {
         match self.vfs.attr(ino, fh) {
-            Ok(attr) => reply.attr(&TTL, &self.file_attr(attr)),
+            Ok(attr) => reply.attr(&ttl(&attr), &self.file_attr(attr)),
             Err(error) => reply.error(errno(error)),
         }
     }
@@ -106,7 +111,7 @@ impl Filesystem for Mount {
                 entry.ino,
                 entry.next_offset as i64,
                 file_type(entry.kind),
-                entry.name,
+                entry.name.as_ref(),
             ) {
                 break;
             }

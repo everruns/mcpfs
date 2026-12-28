@@ -71,7 +71,7 @@ target/release/mcpfs-fusefs mount /tmp/mcp \
 
 Repeat `--server NAME URI` to add a server. Put its `--resource URI` and `--bearer-token-env VAR` options before `--command`. For stdio, `--command` takes the program and its arguments up to the next `--server`. In a named mount, HTTP bearer tokens come from each server's explicit `--bearer-token-env` option.
 
-The example exposes `docs/tools/` and the namespaces provided by `local/`. The mount also provides merged `tools/`, `resources/`, and `skills/` directories wherever there are entries. Unique names keep their paths. If two servers both have a tool named `search`, the merged directory exposes `tools/docs:search` and `tools/local:search`. Resources collide at the same relative path. Skill directory collisions receive the prefix on the directory, so each skill keeps its own `SKILL.md` and supporting files. A server named `search`, `tools`, `resources`, or `skills` gets a `~server-` prefix on its top-level directory.
+The example exposes `docs/tools/` and the namespaces provided by `local/`. The mount also provides merged `tools/`, `resources/`, `skills/`, and `events/` directories wherever there are entries. Unique names keep their paths. If two servers both have a tool named `search`, the merged directory exposes `tools/docs:search` and `tools/local:search`. Resources collide at the same relative path. Skill directory collisions receive the prefix on the directory, so each skill keeps its own `SKILL.md` and supporting files. Event types collide the same way, as in `events/docs:page.updated/`. A server named `search`, `tools`, `resources`, `skills`, or `events` gets a `~server-` prefix on its top-level directory.
 
 ## Serve a virtio-fs share
 
@@ -118,13 +118,16 @@ resources/skill/demo/SKILL.md
 skills/demo/SKILL.md
 skills/demo/references/guide.txt
 tools/do_stuff
+events/incident.created/README.md
+events/incident.created/events.jsonl
 ```
 
 - **Resources** use cached bytes on open when available. A text response becomes UTF-8, a blob becomes its decoded bytes, and a multipart reply becomes a JSON array preserving the individual content blocks. An open fd keeps a consistent copy across seeks and partial reads. Until a file is opened, its size comes from the listing, or is zero if the server supplied none.
 - **Skills** use the [MCP Skills extension](https://skills.extensions.modelcontextprotocol.io/). The driver follows paginated manifests, verifies advertised SHA-256 digests and sizes on open, and enumerates dynamic skills through `resources/directory/read` where available. Listed `skill://` resources are also visible under `skills/`. An extension-declared skill with another URI scheme lives at `skills/~scheme/<scheme>/…`. All skill files are ordinary, non-executable data.
 - **Tools** are executable Bash scripts. Open one as text to read its name, description, and schemas in comments above the executable logic. Pass `--help` to print that information. Invocations write their result to stdout. A tool error, protocol error, or invalid input yields a nonzero exit.
+- **Events** are append-only logs of JSON lines. Opening a log subscribes to it. See [Follow events](#follow-events).
 - **Names** preserve URI scheme, authority, and slash-separated path. Unsafe bytes, a literal percent or tilde, and dot segments use uppercase percent encoding. Empty components use `~empty`. Non-hierarchical URIs use `~opaque`. Query strings and fragments stay on the final component after `~suffix`. If a resource is also a parent (e.g. `foo://a/b` and `foo://a/b/c`), its own bytes live at `resources/foo/a/b/~value`. Overlong components and paths use SHA-256 names. The original URI and tool name are available as xattrs.
-- **Discovery** runs once per server and follows pagination. Each of `resources/`, `skills/`, and `tools/` appears when it contains an entry. Remount to refresh names. Repeat `--resource URI` for concrete template instances. Prompts, sampling, interactive elicitation, and interactive OAuth flows have no filesystem mapping.
+- **Discovery** runs once per server and follows pagination. Each of `resources/`, `skills/`, `tools/`, and `events/` appears when it contains an entry. Remount to refresh names. Repeat `--resource URI` for concrete template instances. Prompts, sampling, interactive elicitation, and interactive OAuth flows have no filesystem mapping.
 
 Discovery reserves space for up to 262,144 projected nodes across all servers in the mount. Each path reserves space for its parent directories and any merged view, so shared prefixes can make the estimate larger than the final inode count. If the catalog exceeds the limit, the mount fails during discovery.
 
@@ -136,9 +139,50 @@ All servers in a mount share a 64 MiB catalog budget. Discovery estimates the si
 /tmp/mcp/search 'streaming'
 /tmp/mcp/search --tools 'OpenAPI'
 /tmp/mcp/search --resources --skills 'reference'
+/tmp/mcp/search --events 'incident'
 ```
 
-`search` matches a case-insensitive literal substring against names and advertised descriptions. It prints one path relative to the mount root per match. Scope flags can be combined, and the default searches all three namespaces. On a multi-server mount it prints paths from the merged views. Skills resolve to their `SKILL.md` files. Search reads the catalog snapshot locally, so it can run without making an MCP request. An empty result succeeds with no output.
+`search` matches a case-insensitive literal substring against names and advertised descriptions. It prints one path relative to the mount root per match. Scope flags can be combined, and the default searches all four namespaces. On a multi-server mount it prints paths from the merged views. Skills resolve to their `SKILL.md` files, and events to their directories. Search reads the catalog snapshot locally, so it can run without making an MCP request. An empty result succeeds with no output.
+
+### Follow events
+
+For a server with the [MCP Events extension](https://github.com/modelcontextprotocol/modelcontextprotocol/blob/main/seps/3415-events-extension.md), each event type is a directory. **The path is the subscription.** Opening a log file subscribes, and the arguments are part of the file name, so ordinary tools can follow, filter, and count events.
+
+```bash
+cd /tmp/mcp/events/incident.created
+cat README.md                                           # what the event is, and its arguments
+tail -f events.jsonl                                    # follow every incident
+tail -f severity=P1,service=api.jsonl                   # let the server filter
+tail -f severity=P1.jsonl | jq --unbuffered -r .data.title
+timeout 10m tail -n 0 -f severity=P1.jsonl | head -n 1  # wait for one event
+tail -n 20 events.jsonl                                 # what arrived recently
+```
+
+`README.md` describes the event type and its arguments, and `schema.json` is the server's full descriptor. `events.jsonl` is the subscription with no arguments, and is absent if the event type requires some. For any other subscription, open `NAME=VALUE.jsonl`, with commas between arguments. The name need not be listed first, and it appears in the directory while it is in use. Write `/` as `%2F`, `,` as `%2C`, and `%` as `%25`. Listing or `stat` never subscribes. Shell globs only match the logs already listed.
+
+Each event is one line with `eventId`, `name`, `timestamp`, and `data`. A line with a top-level `type` is about the subscription itself:
+
+| Line | Meaning |
+| --- | --- |
+| `{"type":"gap","reason":"…"}` | Events may be missing here, for example because the server could not replay them after a disconnect |
+| `{"type":"terminated","error":{…}}` | The server ended the subscription. Open the log again to retry |
+
+A new log starts empty and collects events from the moment it is opened. Reads never block, so `cat` ends at the last event and `tail -f` notices new ones within about a second. All readers of a log share one subscription, and argument order does not matter. After the last reader closes the log, the subscription stays for 10 minutes so that a script can check it repeatedly. When a log is opened later, it resumes from where it stopped if the server supports replay.
+
+Opening a log waits up to five seconds for the server to accept the subscription, so a refusal is an ordinary error:
+
+| Error | Meaning |
+| --- | --- |
+| `EINVAL` | Unknown, malformed, or rejected argument |
+| `ENOENT` | No such event type or log, or a required argument is missing from `events.jsonl` |
+| `EACCES` | The server denied access |
+| `EOPNOTSUPP` | The server does not support this kind of delivery |
+| `EMFILE` | All 16 logs in the mount are open, or the server is at its limit |
+| `EIO` | The server did not answer or failed |
+
+A log holds up to 2 MiB in memory. When it is full it starts over, like a log rotated with `copytruncate`, and repeats the last three seconds of lines so that `tail -f` does not miss any. `tail` then prints "file truncated" and some lines a second time, so use `eventId` to skip duplicates. If the repeated lines would fill more than half the log, a `gap` line takes the place of the oldest ones. An event larger than 512 KiB also becomes a `gap`.
+
+mcpfs prefers push delivery (`events/stream`) and falls back to `events/poll`. An event type that only supports webhooks has no log. Reconnects resume from the server's last cursor. Event data comes from outside, so treat it as untrusted input, especially when passing it to an agent. Remount to refresh the list of event types.
 
 ### Tool arguments
 
@@ -211,7 +255,7 @@ cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 ```
 
-The virtio-fs integration test sends filesystem operations and a tool invocation through shared guest memory and real vhost-user queues. It runs without a VM. Run the live FUSE test separately on a host with `/dev/fuse` and `fusermount3`.
+The virtio-fs integration test sends filesystem operations and a tool invocation through shared guest memory and real vhost-user queues. It runs without a VM. Run the live FUSE test separately on a host with `/dev/fuse` and `fusermount3`. Its event checks also need `jq`.
 
 ```bash
 cargo test --locked -p mcpfs-fusefs --test linux_mount -- --ignored

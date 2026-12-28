@@ -102,7 +102,7 @@ impl Drop for Daemon {
     }
 }
 
-fn start_daemon(socket: &Path, gate: &Path) -> Result<Daemon> {
+fn start_daemon(socket: &Path, gate: &Path, options: &[&str]) -> Result<Daemon> {
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../tests/mcp_server.py");
     Ok(Daemon(
         Command::new(env!("CARGO_BIN_EXE_mcpfs-virtiofs"))
@@ -113,6 +113,7 @@ fn start_daemon(socket: &Path, gate: &Path) -> Result<Daemon> {
             .arg("--hold-tool")
             .arg(gate)
             .arg("--large-resource")
+            .args(options)
             .spawn()
             .context("starting the virtio-fs daemon")?,
     ))
@@ -457,7 +458,7 @@ fn virtiofs_removes_socket_when_signalled() -> Result<()> {
         .prefix("mcpfs-vu-")
         .tempdir_in("/tmp")?;
     let socket = directory.path().join("device.sock");
-    let mut daemon = start_daemon(&socket, directory.path())?;
+    let mut daemon = start_daemon(&socket, directory.path(), &[])?;
     daemon.wait_for_socket(&socket)?;
 
     // SIGINT while waiting for a guest, then SIGTERM with an active connection.
@@ -477,7 +478,7 @@ fn virtiofs_removes_socket_when_signalled() -> Result<()> {
         assert!(!socket.try_exists()?);
         drop(guest);
 
-        daemon = start_daemon(&socket, directory.path())?;
+        daemon = start_daemon(&socket, directory.path(), &[])?;
         daemon.wait_for_socket(&socket)?;
     }
     let mut guest = Guest::new(daemon.connect(&socket)?)?;
@@ -494,7 +495,7 @@ fn virtiofs_serves_mcp_over_vhost_user() -> Result<()> {
         .prefix("mcpfs-vu-")
         .tempdir_in("/tmp")?;
     let socket = directory.path().join("device.sock");
-    let mut daemon = start_daemon(&socket, directory.path())?;
+    let mut daemon = start_daemon(&socket, directory.path(), &[])?;
     let stream = daemon.connect(&socket)?;
     assert_eq!(socket.metadata()?.permissions().mode() & 0o777, 0o600);
     let mut guest = Guest::new(stream)?;
@@ -667,7 +668,7 @@ fn guest_open_capacity_recovers_after_release_and_destroy() -> Result<()> {
         .prefix("mcpfs-vu-")
         .tempdir_in("/tmp")?;
     let socket = directory.path().join("device.sock");
-    let mut daemon = start_daemon(&socket, directory.path())?;
+    let mut daemon = start_daemon(&socket, directory.path(), &[])?;
     let mut guest = Guest::new(daemon.connect(&socket)?)?;
     guest.init()?;
 
@@ -704,6 +705,53 @@ fn guest_open_capacity_recovers_after_release_and_destroy() -> Result<()> {
     guest.send(Opcode::Destroy, 0, &[])?;
     guest.init()?;
     guest.open(Opcode::Open, resource)?;
+    drop(guest);
+    daemon.wait_for_disconnect()
+}
+
+#[test]
+fn guest_follows_an_event_log() -> Result<()> {
+    let directory = tempfile::Builder::new()
+        .prefix("mcpfs-vu-")
+        .tempdir_in("/tmp")?;
+    let socket = directory.path().join("device.sock");
+    let mut daemon = start_daemon(&socket, directory.path(), &["--events"])?;
+    let mut guest = Guest::new(daemon.connect(&socket)?)?;
+    guest.init()?;
+
+    let event = guest.lookup(ROOT, &["events", "incident.created"])?.nodeid;
+    let entry = guest.lookup(event, &["severity=P1.jsonl"])?;
+    assert_eq!((entry.attr_valid, entry.attr_valid_nsec), (0, 0));
+    let log = entry.nodeid;
+    let fh = guest.open(Opcode::Open, log)?;
+    assert!(guest.read(Opcode::Read, log, fh, 0, 4096)?.is_empty());
+    let refused = guest.lookup(event, &["severity=P9.jsonl"])?.nodeid;
+    let err = guest.open(Opcode::Open, refused).unwrap_err();
+    assert_eq!(
+        err.downcast_ref::<io::Error>().unwrap().raw_os_error(),
+        Some(libc::EINVAL)
+    );
+
+    let tool = guest.lookup(ROOT, &["tools", "control"])?.nodeid;
+    let call = guest.open(Opcode::Open, tool)?;
+    let args = br#"{"action":"emit","name":"incident.created","data":{"severity":"P1"}}"#;
+    let mut frame = vec![0; FRAME];
+    frame[..4].copy_from_slice(&(args.len() as u32).to_le_bytes());
+    frame[4..4 + args.len()].copy_from_slice(args);
+    guest.ioctl(tool, call, APPEND, &frame, 0)?;
+    assert_eq!(guest.ioctl(tool, call, RUN, &[], 0)?.0, RUN_SUCCEEDED);
+
+    let line = guest.read(Opcode::Read, log, fh, 0, 4096)?;
+    assert!(line.starts_with(b"{\"data\":{") && line.ends_with(b"}\n"));
+    let attr = guest.lookup(event, &["severity=P1.jsonl"])?.attr;
+    assert_eq!(attr.size, line.len() as u64);
+    assert!(
+        guest
+            .read(Opcode::Read, log, fh, attr.size, 4096)?
+            .is_empty()
+    );
+    guest.release(Opcode::Release, log, fh)?;
+    guest.send(Opcode::Destroy, 0, &[])?;
     drop(guest);
     daemon.wait_for_disconnect()
 }

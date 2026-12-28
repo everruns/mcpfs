@@ -1,6 +1,7 @@
 mod cache;
 mod catalog_budget;
 mod catalog_result;
+mod events;
 mod http;
 mod mcp;
 mod search;
@@ -22,6 +23,7 @@ use serde_json::{Map, Value, json};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::cache::{Cache, FetchTime};
+use crate::events::{EventType, LogHandle, Logs};
 use crate::tree::{Kind, MIME, Node, Tree};
 
 pub use search::run as search_script;
@@ -40,6 +42,9 @@ pub enum FsError {
     BadHandle,
     NoAttribute,
     NotTool,
+    InvalidName,
+    PermissionDenied,
+    Unsupported,
     TooManyOpenFiles,
     SnapshotBudget,
     Io,
@@ -68,10 +73,12 @@ pub struct Attr {
     pub nlink: u32,
     pub timestamp: SystemTime,
     pub modified: SystemTime,
+    /// The size can change at any time, so the kernel must not cache attributes.
+    pub live: bool,
 }
 
 pub struct DirEntry<'a> {
-    pub name: &'a str,
+    pub name: Cow<'a, str>,
     pub ino: u64,
     pub kind: FileKind,
     pub next_offset: usize,
@@ -82,14 +89,19 @@ pub struct Opened {
     pub immutable: bool,
 }
 
-pub struct ReadBytes {
-    file: Arc<OpenFile>,
-    range: Range<usize>,
+pub struct ReadBytes(Chunk);
+
+enum Chunk {
+    Snapshot(Arc<OpenFile>, Range<usize>),
+    Log(Vec<u8>),
 }
 
 impl AsRef<[u8]> for ReadBytes {
     fn as_ref(&self) -> &[u8] {
-        &self.file.bytes[self.range.clone()]
+        match &self.0 {
+            Chunk::Snapshot(file, range) => &file.bytes[range.clone()],
+            Chunk::Log(bytes) => bytes,
+        }
     }
 }
 
@@ -108,6 +120,7 @@ pub struct ToolOutput {
 
 struct OpenFile {
     ino: u64,
+    log: Option<LogHandle>,
     bytes: Arc<[u8]>,
     modified: SystemTime,
     _handle: Option<OwnedSemaphorePermit>,
@@ -195,6 +208,7 @@ pub struct Vfs {
     tree: Tree,
     backends: Vec<Backend>,
     handles: Mutex<Handles>,
+    logs: Logs,
     open_budget: Option<OpenBudget>,
     next: AtomicU64,
     mounted: SystemTime,
@@ -229,19 +243,25 @@ impl Vfs {
                 cache: service.service().clone(),
             })
             .collect();
+        let mounted = SystemTime::now();
         let vfs = Self {
             tree,
             backends,
             handles: Mutex::default(),
+            logs: Logs::new(mounted),
             open_budget,
             next: AtomicU64::new(1),
-            mounted: SystemTime::now(),
+            mounted,
         };
         Ok((Arc::new(vfs), sessions))
     }
 
     fn node(&self, ino: u64) -> Result<&Node, FsError> {
         self.tree.node(ino).ok_or(FsError::NotFound)
+    }
+
+    fn event(node: &Node) -> Option<(usize, &Arc<EventType>)> {
+        node.entry.event.as_ref().map(|event| (node.server, event))
     }
 
     pub fn lookup(&self, parent: u64, name: &OsStr) -> Result<Attr, FsError> {
@@ -252,18 +272,35 @@ impl Vfs {
         let ino = match name.to_str() {
             Some(".") => parent,
             Some("..") => dir.parent,
-            Some(name) => dir.child(name).ok_or(FsError::NotFound)?,
+            Some(name) => match (dir.child(name), Self::event(dir)) {
+                (Some(ino), _) => ino,
+                (None, Some((server, event))) => self.logs.lookup(server, event, name)?,
+                (None, None) => return Err(FsError::NotFound),
+            },
             None => return Err(FsError::NotFound),
         };
         self.attr(ino, None)
     }
 
     pub fn attr(&self, ino: u64, fh: Option<u64>) -> Result<Attr, FsError> {
+        if let Some(log) = self.logs.attr(ino) {
+            return Ok(Attr {
+                ino,
+                size: log.size,
+                perm: 0o400,
+                kind: FileKind::File,
+                nlink: 1,
+                timestamp: self.mounted,
+                modified: log.modified,
+                live: true,
+            });
+        }
         let node = self.node(ino)?;
         let (perm, size, modified) = match &node.entry.kind {
             Kind::Directory => (0o500, 0, self.mounted),
             Kind::Tool(tool) => (0o500, tool.script.len() as u64, self.mounted),
             Kind::Search(script) => (0o500, script.len() as u64, self.mounted),
+            Kind::Text(bytes) => (0o400, bytes.len() as u64, self.mounted),
             Kind::Resource(_) => {
                 let handles = self.handles.lock().unwrap();
                 let (size, modified) = fh
@@ -288,6 +325,7 @@ impl Vfs {
             nlink: node.nlink,
             timestamp: self.mounted,
             modified,
+            live: false,
         })
     }
 
@@ -300,6 +338,10 @@ impl Vfs {
         if FileKind::of(dir) != FileKind::Directory {
             return Err(FsError::NotDirectory);
         }
+        let logs = Self::event(dir)
+            .map(|(server, event)| self.logs.list(server, event))
+            .unwrap_or_default();
+        let kind = |ino| self.tree.node(ino).map_or(FileKind::File, FileKind::of);
         Ok([(".", ino), ("..", dir.parent)]
             .into_iter()
             .skip(offset)
@@ -309,20 +351,22 @@ impl Vfs {
                     .skip(offset.saturating_sub(2))
                     .map(|(name, child)| (name.as_str(), *child)),
             )
+            .map(|(name, ino)| (Cow::Borrowed(name), ino))
+            .chain(
+                logs.into_iter()
+                    .skip(offset.saturating_sub(2 + dir.children.len()))
+                    .map(|(name, ino)| (Cow::Owned(name), ino)),
+            )
             .enumerate()
             .map(move |(index, (name, ino))| DirEntry {
                 name,
                 ino,
-                kind: FileKind::of(self.tree.node(ino).unwrap()),
+                kind: kind(ino),
                 next_offset: offset + index + 1,
             }))
     }
 
     pub async fn open(&self, ino: u64) -> Result<Opened, FsError> {
-        let node = self.node(ino)?;
-        if matches!(node.entry.kind, Kind::Directory) {
-            return Err(FsError::IsDirectory);
-        }
         let handle = self
             .open_budget
             .as_ref()
@@ -334,10 +378,29 @@ impl Vfs {
                     .map_err(|_| FsError::TooManyOpenFiles)
             })
             .transpose()?;
+        if let Some(server) = self.logs.server(ino) {
+            let log = self.logs.open(ino, &self.backends[server].client).await?;
+            let fh = self.next.fetch_add(1, Ordering::Relaxed);
+            let file = OpenFile {
+                ino,
+                log: Some(log),
+                bytes: Arc::default(),
+                modified: self.mounted,
+                _handle: handle,
+                _snapshot: None,
+            };
+            let mut handles = self.handles.lock().unwrap();
+            handles.open.insert(fh, Arc::new(file));
+            return Ok(Opened {
+                fh,
+                immutable: false,
+            });
+        }
+        let node = self.node(ino)?;
         let (bytes, metadata) = match &node.entry.kind {
-            Kind::Directory => unreachable!(),
+            Kind::Directory => return Err(FsError::IsDirectory),
             Kind::Tool(tool) => (tool.script.clone(), None),
-            Kind::Search(script) => (script.clone(), None),
+            Kind::Search(bytes) | Kind::Text(bytes) => (bytes.clone(), None),
             Kind::Resource(resource) => {
                 let backend = &self.backends[node.server];
                 let data = backend
@@ -388,6 +451,7 @@ impl Vfs {
             fh,
             Arc::new(OpenFile {
                 ino,
+                log: None,
                 bytes,
                 modified,
                 _handle: handle,
@@ -407,14 +471,14 @@ impl Vfs {
             .filter(|file| file.ino == ino)
             .cloned()
             .ok_or(FsError::BadHandle)?;
+        if let Some(log) = &file.log {
+            return Ok(ReadBytes(Chunk::Log(log.read(offset, size))));
+        }
         let start = usize::try_from(offset)
             .unwrap_or(usize::MAX)
             .min(file.bytes.len());
         let end = start.saturating_add(size as usize).min(file.bytes.len());
-        Ok(ReadBytes {
-            file,
-            range: start..end,
-        })
+        Ok(ReadBytes(Chunk::Snapshot(file, start..end)))
     }
 
     pub fn release(&self, ino: u64, fh: u64) -> bool {
@@ -434,6 +498,13 @@ impl Vfs {
     }
 
     pub fn getxattr(&self, ino: u64, name: &OsStr) -> Result<Cow<'_, [u8]>, FsError> {
+        if let Some(mut attrs) = self.logs.attrs(ino) {
+            return name
+                .to_str()
+                .and_then(|name| attrs.remove(name))
+                .map(Cow::Owned)
+                .ok_or(FsError::NoAttribute);
+        }
         let node = self.node(ino)?;
         if name == MIME
             && let Some(mime) = self
@@ -453,6 +524,9 @@ impl Vfs {
     }
 
     pub fn listxattr(&self, ino: u64) -> Result<Vec<&'static str>, FsError> {
+        if let Some(attrs) = self.logs.attrs(ino) {
+            return Ok(attrs.into_keys().collect());
+        }
         let node = self.node(ino)?;
         let mut names: Vec<_> = node.entry.attrs.keys().copied().collect();
         if !node.entry.attrs.contains_key(MIME)

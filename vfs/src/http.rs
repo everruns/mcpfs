@@ -18,6 +18,7 @@ use rmcp::transport::streamable_http_client::{
 use sse_stream::SseStream;
 
 use crate::catalog_result::{CatalogRequests, RawMessage};
+use crate::events::{Streams, request_headers};
 
 // Match the SDK's stdio frame and SSE event limits.
 const MAX_BODY: usize = 16 * 1024 * 1024;
@@ -31,6 +32,7 @@ type PostResponse = StreamableHttpPostResponse;
 pub(crate) struct BoundedHttpClient {
     client: reqwest::Client,
     catalog: Arc<CatalogRequests>,
+    events: Arc<Streams>,
 }
 
 impl BoundedHttpClient {
@@ -42,6 +44,7 @@ impl BoundedHttpClient {
                 .redirect(reqwest::redirect::Policy::none())
                 .build()?,
             catalog: Arc::default(),
+            events: Arc::default(),
         })
     }
 
@@ -53,12 +56,20 @@ impl BoundedHttpClient {
         }
     }
 
-    fn preserve_catalog(&self, stream: BoxedSseResponse) -> BoxedSseResponse {
+    fn intercept(&self, stream: BoxedSseResponse) -> BoxedSseResponse {
         let catalog = self.catalog.clone();
+        let events = self.events.clone();
         stream
             .map(move |event| {
                 event.map(|mut event| {
-                    if matches!(event.event.as_deref(), None | Some("") | Some("message"))
+                    if event
+                        .data
+                        .as_deref()
+                        .is_some_and(|data| events.deliver_encoded(data))
+                    {
+                        // Keep the frame, since its ID is where a broken stream resumes.
+                        event.data = None;
+                    } else if matches!(event.event.as_deref(), None | Some("") | Some("message"))
                         && catalog.pending()
                         && let Some(data) = &mut event.data
                         && let Ok(mut message) = serde_json::from_str::<RawMessage>(data)
@@ -115,7 +126,7 @@ impl StreamableHttpClient for BoundedHttpClient {
                 max_event_size,
             )
             .await?;
-        Ok(self.preserve_catalog(stream))
+        Ok(self.intercept(stream))
     }
 
     async fn delete_session(
@@ -166,10 +177,14 @@ impl StreamableHttpClient for BoundedHttpClient {
             }
             request = request.header(name, value);
         }
+        for (name, value) in request_headers(&message) {
+            request = request.header(name, value);
+        }
         if let Some(session_id) = &session_id {
             request = request.header(HEADER_SESSION_ID, session_id.as_ref());
         }
         self.catalog.sent(&message);
+        self.events.sent(&message);
         let response = request.json(&message).send().await?;
         let status = response.status();
         if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN)
@@ -271,7 +286,7 @@ impl StreamableHttpClient for BoundedHttpClient {
             .is_some_and(|ty| ty.starts_with(EVENT_STREAM_MIME_TYPE))
         {
             return Ok(PostResponse::Sse(
-                self.preserve_catalog(bounded_sse(response, max_event_size)),
+                self.intercept(bounded_sse(response, max_event_size)),
                 response_session,
             ));
         }

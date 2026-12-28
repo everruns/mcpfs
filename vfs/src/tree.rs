@@ -8,6 +8,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use crate::catalog_budget::CatalogBudget;
+use crate::events::EventType;
 
 pub(crate) const ROOT: u64 = 1;
 pub(crate) const MIME: &str = "user.mcp.mime_type";
@@ -15,7 +16,7 @@ pub(crate) const URI: &str = "user.mcp.uri";
 pub(crate) const NAME: &str = "user.mcp.name";
 pub(crate) const DESCRIPTION: &str = "user.mcp.description";
 pub(crate) const FRONTMATTER: &str = "user.mcp.frontmatter";
-pub(crate) const NAMESPACES: [&str; 3] = ["tools", "resources", "skills"];
+pub(crate) const NAMESPACES: [&str; 4] = ["tools", "resources", "skills", "events"];
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub(crate) struct Resource {
@@ -38,6 +39,8 @@ pub(crate) enum Kind {
     Resource(Resource),
     Tool(Tool),
     Search(Arc<[u8]>),
+    /// Generated documentation, readable but not executable.
+    Text(Arc<[u8]>),
 }
 
 #[derive(Clone, Debug, Default)]
@@ -45,6 +48,8 @@ pub(crate) struct Entry {
     pub(crate) kind: Kind,
     pub(crate) attrs: BTreeMap<&'static str, Vec<u8>>,
     pub(crate) size: u64,
+    /// Marks an event type's directory, whose logs are resolved outside the catalog.
+    pub(crate) event: Option<Arc<EventType>>,
 }
 
 impl Entry {
@@ -74,6 +79,7 @@ impl Entry {
             kind,
             attrs,
             size: size.unwrap_or(0),
+            event: None,
         }
     }
 
@@ -84,7 +90,7 @@ impl Entry {
                 resource.uri.capacity() + resource.digest.as_ref().map_or(0, String::capacity)
             }
             Kind::Tool(tool) => tool.name.capacity() + tool.script.len(),
-            Kind::Search(bytes) => bytes.len(),
+            Kind::Search(bytes) | Kind::Text(bytes) => bytes.len(),
         };
         identity
             + self
@@ -238,7 +244,7 @@ impl Paths {
                 script: crate::tool::script(executable, name, desc).into(),
             }),
             attrs,
-            size: 0,
+            ..Entry::default()
         })
     }
 
@@ -482,6 +488,7 @@ impl Tree {
                         && origins.iter().any(|&ino| {
                             let node = &tree.nodes[(ino - ROOT) as usize];
                             !node.is_directory()
+                                || node.entry.event.is_some()
                                 || node.entry.attrs.contains_key(URI)
                                 || (namespace == "skills" && node.child("SKILL.md").is_some())
                         });
@@ -570,7 +577,11 @@ impl Tree {
         let origin = &self.nodes[(ino - ROOT) as usize];
         if origin.is_directory() {
             self.bytes.charge(origin.entry.payload_bytes())?;
-            self.add_node(parent, name, origin.entry.clone())
+            let (server, entry) = (origin.server, origin.entry.clone());
+            let ino = self.add_node(parent, name, entry)?;
+            // An event directory opens subscriptions on the server it came from.
+            self.nodes[(ino - ROOT) as usize].server = server;
+            Ok(ino)
         } else {
             self.link(parent, name, ino)?;
             self.nodes[(ino - ROOT) as usize].nlink += 1;
@@ -591,7 +602,7 @@ impl Tree {
             Entry {
                 kind: Kind::Search(script.into()),
                 attrs: BTreeMap::from([(MIME, b"text/x-shellscript".to_vec())]),
-                size: 0,
+                ..Entry::default()
             },
         )?;
         self.nodes[0].sort_children();

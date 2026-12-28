@@ -8,8 +8,8 @@ use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use rmcp::ClientHandler;
 use rmcp::model::{
-    CallToolRequest, CallToolRequestParams, ClientRequest, ContentBlock, CustomRequest,
-    ListResourcesRequest, ListToolsRequest, PaginatedRequestParams, ProtocolVersion,
+    CallToolRequest, CallToolRequestParams, ClientConfig, ClientRequest, ContentBlock,
+    CustomRequest, ListResourcesRequest, ListToolsRequest, PaginatedRequestParams, ProtocolVersion,
     ReadResourceRequest, ReadResourceRequestParams, ReadResourceResult, ResourceContents,
     ResourceUpdatedNotificationParam, ServerNotification, ServerResult, SubscribeRequestParams,
     SubscriptionFilter, UnsubscribeRequestParams,
@@ -30,6 +30,7 @@ use tokio::time::{Instant, sleep, timeout};
 use crate::cache::{self, Cache, Data, FetchTime, ReadInterests};
 use crate::catalog_budget::CatalogBudget;
 use crate::catalog_result::{LIST_SKILLS, RAW_CATALOG, READ_DIRECTORY};
+use crate::events;
 use crate::stdio::StdioTransport;
 use crate::tree::{
     DESCRIPTION, Entry, FRONTMATTER, Kind, MIME, NAME, Paths, Resource, Tree, add_resource,
@@ -47,6 +48,16 @@ pub(crate) type Client = Peer<RoleClient>;
 pub(crate) type Session = RunningService<RoleClient, Cache>;
 
 impl ClientHandler for Cache {
+    fn get_info(&self) -> ClientConfig {
+        let mut config = ClientConfig::default();
+        config
+            .capabilities
+            .extensions
+            .get_or_insert_default()
+            .insert(events::EVENTS.into(), Map::new());
+        config
+    }
+
     async fn on_resource_updated(
         &self,
         update: ResourceUpdatedNotificationParam,
@@ -671,11 +682,13 @@ pub(crate) async fn catalog(
     helper: &Path,
     mut paths: Paths,
 ) -> Result<Tree> {
-    let caps = &client
-        .peer_info()
-        .context("missing server capabilities")?
-        .capabilities;
-    let skill_settings = caps.extensions.as_ref().and_then(|e| e.get(SKILLS));
+    let info = client.peer_info().context("missing server capabilities")?;
+    let caps = &info.capabilities;
+    let extension = |name| caps.extensions.as_ref().and_then(|e| e.get(name));
+    let skill_settings = extension(SKILLS);
+    // Events rely on per-request metadata that earlier protocol revisions lack.
+    let has_events = info.protocol_version == ProtocolVersion::V_2026_07_28
+        && extension(events::EVENTS).is_some();
     let budget = &paths.bytes;
     let discover = |supported, method, field| async move {
         if supported {
@@ -684,10 +697,11 @@ pub(crate) async fn catalog(
             Ok(Vec::new())
         }
     };
-    let (resources, skills, tools) = tokio::try_join!(
+    let (resources, skills, tools, event_types) = tokio::try_join!(
         discover(caps.resources.is_some(), "resources/list", "resources"),
         discover(skill_settings.is_some(), LIST_SKILLS, "skills"),
         discover(caps.tools.is_some(), "tools/list", "tools"),
+        discover(has_events, events::LIST, "events"),
     )?;
     for uri in extra {
         add_resource(&mut paths, uri, Entry::resource(uri, &Value::Null))?;
@@ -704,10 +718,11 @@ pub(crate) async fn catalog(
         let entry = paths.tool_entry(name, &desc, helper)?;
         paths.insert(vec!["tools".into(), component(name)], entry)?;
     }
+    events::add_events(&mut paths, &event_types)?;
     Tree::build(paths)
 }
 
-async fn request(
+pub(crate) async fn request(
     client: &Client,
     request: ClientRequest,
     deadline: Duration,

@@ -16,6 +16,11 @@ use tokio::runtime::Handle;
 const TTL: Duration = Duration::from_secs(1);
 const IOCTL_BYTES: usize = 64 * 1024 * 1024;
 
+/// Followers such as tail compare sizes, so a growing log must bypass the attribute cache.
+fn ttl(attr: &Attr) -> Duration {
+    if attr.live { Duration::ZERO } else { TTL }
+}
+
 fn io_error(error: FsError) -> io::Error {
     io::Error::from_raw_os_error(errno(error))
 }
@@ -143,11 +148,12 @@ impl FileSystem for GuestFs {
             .vfs
             .lookup(parent, OsStr::from_bytes(name.to_bytes()))
             .map_err(io_error)?;
+        let timeout = ttl(&attr);
         Ok(Entry {
             inode: attr.ino,
             attr: self.stat(attr),
-            attr_timeout: TTL,
-            entry_timeout: TTL,
+            attr_timeout: timeout,
+            entry_timeout: timeout,
             ..Default::default()
         })
     }
@@ -159,7 +165,8 @@ impl FileSystem for GuestFs {
         handle: Option<u64>,
     ) -> io::Result<(stat64, Duration)> {
         let attr = self.vfs.attr(inode, handle).map_err(io_error)?;
-        Ok((self.stat(attr), TTL))
+        let timeout = ttl(&attr);
+        Ok((self.stat(attr), timeout))
     }
 
     fn access(&self, ctx: &Context, inode: u64, mask: u32) -> io::Result<()> {

@@ -2,13 +2,14 @@ use std::io;
 use std::process::Stdio;
 use std::time::Duration;
 
-use rmcp::model::{ClientJsonRpcMessage, ServerJsonRpcMessage};
+use rmcp::model::{ClientJsonRpcMessage, ServerJsonRpcMessage, ServerNotification};
 use rmcp::service::{RoleClient, ServiceRole};
 use rmcp::transport::{Transport, async_rw::AsyncRwTransport};
 use serde_json::Value;
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 
-use crate::catalog_result::CatalogRequests;
+use crate::catalog_result::{CatalogRequests, RawMessage};
+use crate::events::Streams;
 
 /// Use the SDK's bounded newline transport with a raw result type so request
 /// correlation can select the decoder before the SDK interprets the response.
@@ -32,6 +33,7 @@ pub(crate) struct StdioTransport {
     child: Child,
     transport: AsyncRwTransport<RawClient, ChildStdout, ChildStdin>,
     catalog: CatalogRequests,
+    events: Streams,
 }
 
 impl StdioTransport {
@@ -46,7 +48,22 @@ impl StdioTransport {
             child,
             transport: AsyncRwTransport::new(stdout, stdin),
             catalog: CatalogRequests::default(),
+            events: Streams::default(),
         })
+    }
+}
+
+impl StdioTransport {
+    fn deliver_event(&self, message: &RawMessage) -> bool {
+        let RawMessage::Notification(message) = message else {
+            return false;
+        };
+        let ServerNotification::CustomNotification(custom) = &message.notification else {
+            return false;
+        };
+        // Encoding restores the metadata that the SDK moved out of the parameters.
+        serde_json::to_value(custom)
+            .is_ok_and(|encoded| self.events.deliver(&custom.method, &encoded["params"]))
     }
 }
 
@@ -58,11 +75,15 @@ impl Transport<RoleClient> for StdioTransport {
         message: ClientJsonRpcMessage,
     ) -> impl Future<Output = io::Result<()>> + Send + 'static {
         self.catalog.sent(&message);
+        self.events.sent(&message);
         self.transport.send(message)
     }
 
     async fn receive(&mut self) -> Option<ServerJsonRpcMessage> {
         while let Some(message) = self.transport.receive().await {
+            if self.deliver_event(&message) {
+                continue;
+            }
             match self.catalog.decode(message) {
                 Ok(message) => return Some(message),
                 Err(error) => {
